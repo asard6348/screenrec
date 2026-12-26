@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import os
 import signal
 import subprocess
@@ -13,11 +14,15 @@ PIDFILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "screenrec.pid"
 RECORD_MIC = False
 RECORD_SYSTEM = True
 FPS = 30
+# "mkv" or "mp4"
+# WARNING: with "mp4", a crash, power loss or forced kill can leave the file unplayable.
+FORMAT = "mkv"
 
 DEST = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
 SC = "org.freedesktop.portal.ScreenCast"
 WATCHER = "org.kde.StatusNotifierWatcher"
+MUXERS = {"mp4": "mp4mux", "mkv": "matroskamux"}
 
 SNI_XML = """
 <node>
@@ -60,34 +65,40 @@ SNI_XML = """
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 loop = GLib.MainLoop()
 sender = bus.get_unique_name()[1:].replace(".", "_")
-state = {"proc": None, "abort": False, "stops": 0}
+state = {"proc": None, "abort": False, "stopping": False}
 counter = 0
 
 
-def running_pid():
+def lock_or_stop():
+    """Return the held lock file, or stop the running instance and return None."""
+    lock = open(PIDFILE, "a+")
     try:
-        pid = int(PIDFILE.read_text())
-        os.kill(pid, 0)
-        return pid
-    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.seek(0)
+        try:
+            os.kill(int(lock.read()), signal.SIGINT)
+        except (ValueError, ProcessLookupError):
+            pass
+        lock.close()
         return None
+    return lock
 
 
 def stop_recording():
     proc = state["proc"]
-    if not proc or proc.poll() is not None:
+    if not proc or proc.poll() is not None or state["stopping"]:
         return
-    state["stops"] += 1
+    state["stopping"] = True
     proc.send_signal(signal.SIGINT)
-    if state["stops"] == 1:
-        GLib.timeout_add_seconds(3, escalate, proc, signal.SIGINT)
+    GLib.timeout_add_seconds(5, escalate, proc, signal.SIGINT)
 
 
 def escalate(proc, sig):
     if proc.poll() is None:
         proc.send_signal(sig)
         if sig == signal.SIGINT:
-            GLib.timeout_add_seconds(3, escalate, proc, signal.SIGKILL)
+            GLib.timeout_add_seconds(5, escalate, proc, signal.SIGKILL)
     return GLib.SOURCE_REMOVE
 
 
@@ -194,40 +205,36 @@ def start_portal():
     return session, node, fd
 
 
-def pactl(cmd):
-    try:
-        return subprocess.check_output(["pactl", cmd], text=True).strip()
-    except Exception:
-        return None
-
-
 def build_pipeline(fd, node, out):
     args = ["gst-launch-1.0", "-e",
-            "matroskamux", "name=mux", "!", "filesink", f"location={out}",
+            MUXERS[FORMAT], "name=mux", "!", "filesink", f"location={out}",
             "pipewiresrc", f"fd={fd}", f"path={node}", "do-timestamp=true", "!",
             "queue", "max-size-time=3000000000", "!",
             "videoconvert", "!",
             "compositor", "name=comp", "background=black",
             f"latency={1000000000 // FPS * 3}", "!",
             f"video/x-raw,framerate={FPS}/1", "!", "videoconvert", "!",
+            "videoscale", "!",
+            "video/x-raw,format=I420,width=(int)[2,16384,2],height=(int)[2,16384,2]", "!",
             "x264enc", "speed-preset=veryfast", "tune=zerolatency",
             "pass=quant", "quantizer=22", "!",
-            "h264parse", "!", "queue", "!", "mux."]
+            "queue", "!", "mux."]
 
     tail = ["audio/x-raw,rate=48000,channels=2", "!", "queue", "!", "mix."]
     sources = []
     if RECORD_MIC:
         sources.append(["pipewiresrc", "do-timestamp=true", "!", "audio/x-raw", "!",
                         "audioconvert", "!", "audioresample", "!", *tail])
-    sink = pactl("get-default-sink") if RECORD_SYSTEM else None
-    if sink:
-        sources.append(["pipewiresrc", f"target-object={sink}",
+    if RECORD_SYSTEM:
+        sources.append(["pipewiresrc",
                         'stream-properties="props,stream.capture.sink=true"',
                         "do-timestamp=true", "!", "audio/x-raw", "!",
                         "audioconvert", "!", "audioresample", "!", *tail])
     if sources:
+        encoder = (["voaacenc", "bitrate=128000"] if FORMAT == "mp4"
+                   else ["opusenc", "bitrate=128000"])
         args += ["audiomixer", "name=mix", "latency=200000000", "!",
-                 "audioconvert", "!", "opusenc", "bitrate=128000", "!",
+                 "audio/x-raw,channels=2", "!", "audioconvert", "!", *encoder, "!",
                  "queue", "!", "mux."]
         for source in sources:
             args += source
@@ -235,20 +242,28 @@ def build_pipeline(fd, node, out):
 
 
 def main():
-    pid = running_pid()
-    if pid:
-        os.kill(pid, signal.SIGINT)
+    if FORMAT not in MUXERS:
+        raise SystemExit(f"unknown FORMAT: {FORMAT}")
+
+    lock = lock_or_stop()
+    if not lock:
         return
 
-    PIDFILE.write_text(str(os.getpid()))
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, on_signal)
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, on_signal)
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
 
     session = fd = None
     try:
         session, node, fd = start_portal()
+        # stop if sharing is ended from the desktop's own indicator
+        bus.signal_subscribe(DEST, "org.freedesktop.portal.Session", "Closed",
+                             session, None, Gio.DBusSignalFlags.NONE,
+                             lambda *_: on_signal())
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        out = OUT_DIR / f"rec-{time.strftime('%Y%m%d-%H%M%S')}.mkv"
+        out = OUT_DIR / f"rec-{time.strftime('%Y%m%d-%H%M%S')}.{FORMAT}"
 
         proc = subprocess.Popen(build_pipeline(fd, node, out),
                                 pass_fds=(fd,), start_new_session=True)
@@ -265,8 +280,9 @@ def main():
         GLib.timeout_add(500, poll)
         loop.run()
         proc.wait()
-        print(f"saved {out}" if proc.returncode == 0
-              else f"gst-launch exited with {proc.returncode}")
+        if proc.returncode != 0:
+            raise SystemExit(f"gst-launch exited with {proc.returncode}")
+        print(f"saved {out}")
     finally:
         if fd is not None:
             os.close(fd)
@@ -276,7 +292,7 @@ def main():
                               "Close", None, None, Gio.DBusCallFlags.NONE, -1, None)
             except GLib.Error:
                 pass
-        PIDFILE.unlink(missing_ok=True)
+        lock.close()
 
 
 if __name__ == "__main__":
